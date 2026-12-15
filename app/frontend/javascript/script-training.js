@@ -1,3 +1,4 @@
+/* 2026-12-15: queue requests and restore form state; no model changes. */
 console.log("Grid-search training script loaded");
 
 document.addEventListener(
@@ -50,6 +51,12 @@ const listInputIds = [
 async function initializeTrainingPage() {
 
     preselectFeatures();
+    restoreDraft();
+    document.addEventListener('input',saveDraft);
+    document.addEventListener('change',saveDraft);
+    window.addEventListener('pagehide',saveDraft);
+    refreshTrainingOrders();
+    setInterval(refreshTrainingOrders,5000);
 
     registerEventListeners();
 
@@ -528,10 +535,10 @@ function validateConfiguration(config) {
         );
     }
 
-    if (totalExperiments > 100) {
+    if (totalExperiments > 1000) {
         throw new Error(
             `The configuration generates ${totalExperiments} experiments. ` +
-            "The maximum allowed is 100."
+            "The maximum allowed is 1000."
         );
     }
 }
@@ -541,139 +548,65 @@ function validateConfiguration(config) {
    ================================================================ */
 
 async function trainModel() {
-
-    let config;
-
     try {
-
-        config = getConfiguration();
-
-        validateConfiguration(
-            config
-        );
-
-    } catch (error) {
-
-        alert(
-            error.message
-        );
-
-        return;
-    }
-
-
-    setTrainingState(
-        "running",
-        "RUNNING"
-    );
-
-    setTrainingMessage(
-        "The experiment grid is running. Keep this page open until the backend returns the results."
-    );
-
-
-    try {
-
-        const response = await fetch(
-            "/api/train-model",
-            {
-                method: "POST",
-
-                headers: {
-                    "Content-Type": "application/json"
-                },
-
-                body: JSON.stringify(
-                    config
-                )
-            }
-        );
-
-
+        const config = getConfiguration();
+        validateConfiguration(config);
+        const response = await fetch('/api/training-orders', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(config)});
         const result = await response.json();
-
-
-        if (!response.ok) {
-
-            const detail =
-                result.detail ?? "Training failed.";
-
-            throw new Error(
-                typeof detail === "string"
-                    ? detail
-                    : JSON.stringify(detail)
-            );
+        if (!response.ok) throw new Error(JSON.stringify(result.detail || result));
+        setTrainingState('completed', 'QUEUED');
+        setTrainingMessage(`Order #${result.id} submitted. You can leave the page or submit another order.`);
+        await refreshTrainingOrders();
+    } catch(error) { setTrainingState('failed','ERROR'); setTrainingMessage(error.message); }
+}
+const draftKey = 'deformation.training.draft.v1';
+function saveDraft() {
+    const values = [...document.querySelectorAll('input,select,textarea')].map(el =>
+        (el.type === 'checkbox' || el.type === 'radio') ? el.checked : el.value);
+    try { localStorage.setItem(draftKey, JSON.stringify(values)); } catch(_) {}
+}
+function restoreDraft() {
+    try {
+        const values = JSON.parse(localStorage.getItem(draftKey) || '[]');
+        document.querySelectorAll('input,select,textarea').forEach((el,i) => {
+            if (values[i] === undefined) return;
+            if (el.type === 'checkbox' || el.type === 'radio') el.checked = Boolean(values[i]);
+            else el.value = values[i];
+        });
+    } catch(_) {}
+}
+async function refreshTrainingOrders() {
+    const list = document.getElementById('trainingOrdersList');
+    if (!list) return;
+    try {
+        const response = await fetch('/api/training-orders');
+        if (!response.ok) throw new Error('Could not load orders');
+        list.replaceChildren();
+        for (const order of await response.json()) {
+            const row = document.createElement('div');
+            const label = document.createElement('span');
+            label.textContent = `#${order.id} ${order.model}: ${order.status} `;
+            row.append(label);
+            if (order.status === 'pending') {
+                const btn = document.createElement('button'); btn.type='button'; btn.textContent='Cancel';
+                btn.onclick = async () => { await fetch(`/api/training-orders/${order.id}/cancel`,{method:'POST'}); refreshTrainingOrders(); };
+                row.append(btn);
+            }
+            if (order.status === 'completed') {
+                const btn = document.createElement('button'); btn.type='button'; btn.textContent='View results';
+                btn.onclick = async () => {
+                    const detail = await (await fetch(`/api/training-orders/${order.id}`)).json();
+                    if (detail.result?.best_result) {
+                        renderBestExperiment(detail.result.best_result);
+                        renderAllComparisonPlots((detail.result.experiments || []).filter(e=>e.status==='completed'));
+                    }
+                };
+                row.append(btn);
+            }
+            if (order.error) { const error = document.createElement('small'); error.textContent=order.error; row.append(error); }
+            list.append(row);
         }
-
-
-        console.log(
-            "Training response:",
-            result
-        );
-
-
-        if (!result.best_result) {
-
-            throw new Error(
-                "The backend did not return a best experiment."
-            );
-        }
-
-
-        const completedExperiments =
-            Array.isArray(result.experiments)
-                ? result.experiments.filter(
-                    experiment =>
-                        experiment.status === "completed"
-                )
-                : [];
-
-
-        renderBestExperiment(
-            result.best_result
-        );
-
-
-        renderAllComparisonPlots(
-            completedExperiments
-        );
-
-
-        setTrainingState(
-            "completed",
-            "COMPLETED"
-        );
-
-
-        setTrainingMessage(
-            `${result.completed_runs} experiments completed. ` +
-            `${result.failed_runs} experiments failed. ` +
-            "The best experiment is displayed."
-        );
-
-    } catch (error) {
-
-        console.error(
-            "Training request failed:",
-            error
-        );
-
-
-        setTrainingState(
-            "failed",
-            "FAILED"
-        );
-
-
-        setTrainingMessage(
-            error.message
-        );
-
-
-        alert(
-            error.message
-        );
-    }
+    } catch(error) { list.textContent=error.message; }
 }
 
 
@@ -753,6 +686,75 @@ function renderBestExperiment(result) {
     );
 }
 
+function renderTrainingHistory(result) {
+
+    const plotElement = document.getElementById(
+        "trainingHistoryPlot"
+    );
+
+    if (!plotElement) {
+        return;
+    }
+
+    const loss = Array.isArray(result.loss)
+        ? result.loss
+        : [];
+
+    const validationLoss = Array.isArray(result.val_loss)
+        ? result.val_loss
+        : [];
+
+    if (loss.length === 0) {
+        plotElement.innerHTML =
+            '<p class="chart-explanation">' +
+            'Training history is unavailable.' +
+            '</p>';
+
+        return;
+    }
+
+    Plotly.react(
+        "trainingHistoryPlot",
+        [
+            {
+                x: loss.map((_, index) => index + 1),
+                y: loss,
+                type: "scatter",
+                mode: "lines",
+                name: "Training Loss"
+            },
+            {
+                x: validationLoss.map(
+                    (_, index) => index + 1
+                ),
+                y: validationLoss,
+                type: "scatter",
+                mode: "lines",
+                name: "Validation Loss"
+            }
+        ],
+        {
+            xaxis: {
+                title: "Epoch"
+            },
+            yaxis: {
+                title: "Loss"
+            },
+            margin: {
+                l: 75,
+                r: 30,
+                t: 40,
+                b: 65
+            },
+            paper_bgcolor: "#ffffff",
+            plot_bgcolor: "#ffffff"
+        },
+        {
+            responsive: true,
+            displaylogo: false
+        }
+    );
+}
 
 function updateBestConfiguration(result) {
 
@@ -806,6 +808,168 @@ function updateBestConfiguration(result) {
     );
 }
 
+function setText(
+    elementId,
+    value
+) {
+
+    const element =
+        document.getElementById(
+            elementId
+        );
+
+    if (!element) {
+        return;
+    }
+
+    element.innerText =
+        value ?? "—";
+}
+
+function setMetricValue(
+    elementId,
+    value
+) {
+
+    const element =
+        document.getElementById(
+            elementId
+        );
+
+    if (!element) {
+        return;
+    }
+
+    if (
+        value === null ||
+        value === undefined ||
+        !Number.isFinite(
+            Number(value)
+        )
+    ) {
+
+        element.innerText = "—";
+        return;
+    }
+
+    element.innerText =
+        Number(value).toFixed(4);
+}
+
+function formatMetric(value) {
+
+    if (
+        value === null ||
+        value === undefined ||
+        !Number.isFinite(
+            Number(value)
+        )
+    ) {
+        return "—";
+    }
+
+    return Number(value)
+        .toFixed(4);
+}
+
+function formatScientific(value) {
+
+    if (
+        value === null ||
+        value === undefined ||
+        !Number.isFinite(
+            Number(value)
+        )
+    ) {
+        return "—";
+    }
+
+    return Number(value)
+        .toExponential(2);
+}
+
+function renderTrainingHistory(result) {
+
+    const container = document.getElementById(
+        "trainingHistoryPlot"
+    );
+
+    if (!container) {
+        console.error(
+            'Element "trainingHistoryPlot" was not found.'
+        );
+        return;
+    }
+
+    const loss = Array.isArray(result.loss)
+        ? result.loss
+        : [];
+
+    const valLoss = Array.isArray(result.val_loss)
+        ? result.val_loss
+        : [];
+
+    if (loss.length === 0) {
+        container.innerHTML =
+            '<p class="chart-explanation">' +
+            'Training history is unavailable.' +
+            '</p>';
+        return;
+    }
+
+    const traces = [
+        {
+            x: loss.map((_, index) => index + 1),
+            y: loss,
+            type: "scatter",
+            mode: "lines",
+            name: "Training Loss"
+        }
+    ];
+
+    if (valLoss.length > 0) {
+        traces.push({
+            x: valLoss.map((_, index) => index + 1),
+            y: valLoss,
+            type: "scatter",
+            mode: "lines",
+            name: "Validation Loss"
+        });
+    }
+
+    Plotly.react(
+        "trainingHistoryPlot",
+        traces,
+        {
+            title: {
+                text: "Training and Validation Loss"
+            },
+            xaxis: {
+                title: {
+                    text: "Epoch"
+                }
+            },
+            yaxis: {
+                title: {
+                    text: "Loss"
+                }
+            },
+            margin: {
+                l: 75,
+                r: 30,
+                t: 60,
+                b: 65
+            },
+            paper_bgcolor: "#ffffff",
+            plot_bgcolor: "#ffffff",
+            hovermode: "x unified"
+        },
+        {
+            responsive: true,
+            displaylogo: false
+        }
+    );
+}
 
 function updateMetrics(result) {
 
@@ -1343,37 +1507,6 @@ function buildExperimentHoverText(
     );
 }
 
-
-function buildExperimentHoverText(
-    experiment,
-    benchmarkLabel,
-    metricLabel,
-    annValue,
-    benchmarkValue,
-    difference,
-    resultLabel
-) {
-
-    return [
-        `<b>Experiment ${experiment.experiment_id ?? "—"}</b>`,
-        `Benchmark: ${benchmarkLabel}`,
-        `Metric: ${metricLabel}`,
-        `ANN: ${formatMetric(annValue)}`,
-        `Benchmark: ${formatMetric(benchmarkValue)}`,
-        `Difference: ${formatMetric(difference)}`,
-        `Result: ${resultLabel}`,
-        "",
-        `Model: ${experiment.model ?? "—"}`,
-        `Lookback: ${experiment.lookback_steps ?? "—"}`,
-        `Horizon: ${experiment.horizon ?? "—"}`,
-        `Epochs: ${experiment.epochs ?? "—"}`,
-        `Batch size: ${experiment.batch_size ?? "—"}`,
-        `Learning rate: ${formatScientific(experiment.learning_rate)}`,
-        `Dropout: ${experiment.dropout ?? "—"}`,
-        `Units: ${experiment.units ?? "—"}`
-    ].join("<br>");
-}
-
 /* ================================================================
    BEST-EXPERIMENT PREDICTION PLOT
    ================================================================ */
@@ -1488,7 +1621,7 @@ function renderPredictionPlot(result) {
                     mode: "lines",
 
                     name:
-                        `Predicted Test ${sample.test_id}`,
+                        `${result.model} Prediction | Test ${sample.test_id}`,
 
                     y:
                         targetPlot.predicted,
@@ -1652,4 +1785,138 @@ function getPredictionColors(index) {
     return colorPairs[
         index % colorPairs.length
     ];
+}
+
+/* ================================================================
+   EXISTING EXPERIMENTS
+   ================================================================ */
+
+async function loadExistingExperiments() {
+
+    try {
+
+        const response = await fetch(
+            "/api/experiments"
+        );
+
+        if (!response.ok) {
+
+            throw new Error(
+                "Failed to load experiments."
+            );
+        }
+
+        const experiments =
+            await response.json();
+
+        if (
+            !Array.isArray(experiments) ||
+            experiments.length === 0
+        ) {
+
+            setTrainingMessage(
+                "No previous experiments were found."
+            );
+
+            return;
+        }
+
+        const completedExperiments =
+            experiments.filter(
+                experiment =>
+                    experiment.status === undefined ||
+                    experiment.status === "completed"
+            );
+
+        if (
+            completedExperiments.length === 0
+        ) {
+
+            setTrainingMessage(
+                "No completed experiments were found."
+            );
+
+            return;
+        }
+
+        renderAllComparisonPlots(
+            completedExperiments
+        );
+
+        const bestExperiment =
+            findBestExperiment(
+                completedExperiments
+            );
+
+        if (bestExperiment) {
+
+            updateBestConfiguration(
+                bestExperiment
+            );
+
+            updateMetrics(
+                bestExperiment
+            );
+
+            updateBenchmarkTable(
+                bestExperiment
+            );
+
+            setTrainingMessage(
+                `${completedExperiments.length} previous experiments loaded.`
+            );
+        }
+
+    }
+    catch (error) {
+
+        console.error(
+            "Could not load experiments:",
+            error
+        );
+
+        setTrainingMessage(
+            "Failed to load previous experiments."
+        );
+    }
+}
+
+function findBestExperiment(
+    experiments
+) {
+
+    if (
+        !Array.isArray(experiments) ||
+        experiments.length === 0
+    ) {
+        return null;
+    }
+
+    return experiments.reduce(
+        (best, current) => {
+
+            if (!best) {
+                return current;
+            }
+
+            const currentMae =
+                Number(current.mae);
+
+            const bestMae =
+                Number(best.mae);
+
+            if (
+                Number.isFinite(currentMae) &&
+                Number.isFinite(bestMae)
+            ) {
+
+                return currentMae < bestMae
+                    ? current
+                    : best;
+            }
+
+            return best;
+        },
+        null
+    );
 }

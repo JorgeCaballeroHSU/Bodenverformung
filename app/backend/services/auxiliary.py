@@ -217,7 +217,11 @@ def update_prediction_experiment_table(
 
         linear_trend_mae,
         linear_trend_rmse,
-        linear_trend_r2):
+        linear_trend_r2,
+
+        timeseries_inputs,
+        static_inputs,
+        targets):
 
     db = Database()
 
@@ -360,6 +364,20 @@ def update_prediction_experiment_table(
                     experiment_config
                 )
             )
+        )
+
+        if experiment_id == -1:
+
+            raise RuntimeError(
+                "Could not save the prediction experiment."
+            )
+
+        save_experiment_features(
+            db=db,
+            experiment_id=experiment_id,
+            timeseries_inputs=timeseries_inputs,
+            static_inputs=static_inputs,
+            targets=targets
         )
 
         return experiment_id
@@ -583,3 +601,89 @@ def build_evaluation_data(
         np.asarray(eval_y, dtype=np.float32),
         np.asarray(eval_test_ids)
     )
+
+def ensure_feature(db, feature_name):
+
+    result = db.fetchInfo(
+        """
+        SELECT id
+        FROM features
+        WHERE feature_name = ?
+        """,
+        (feature_name,)
+    )
+
+    if result:
+        return result[0]["id"]
+
+    feature_id, row_count = db.insertItemsTable(
+        """
+        INSERT INTO features (
+            feature_name
+        )
+        VALUES (?)
+        """,
+        (feature_name,)
+    )
+
+    if feature_id == -1:
+        raise RuntimeError(
+            f'Could not create feature "{feature_name}".'
+        )
+
+    return feature_id
+
+def save_experiment_features(
+    db,
+    experiment_id,
+    timeseries_inputs,
+    static_inputs,
+    targets
+):
+
+    feature_groups = (
+        (
+            timeseries_inputs,
+            "timeseries_input"
+        ),
+        (
+            static_inputs,
+            "static_input"
+        ),
+        (
+            targets,
+            "target"
+        )
+    )
+
+    for feature_names, feature_role in feature_groups:
+
+        for feature_name in feature_names:
+
+            feature_id = ensure_feature(
+                db,
+                feature_name
+            )
+
+            result = db.insertItemsTable(
+                """
+                INSERT OR IGNORE INTO experiment_features (
+                    experiment_id,
+                    feature_id,
+                    feature_role
+                )
+                VALUES (?, ?, ?)
+                """,
+                (
+                    experiment_id,
+                    feature_id,
+                    feature_role
+                )
+            )
+
+            if result == (-1, -1):
+                raise RuntimeError(
+                    "Could not save experiment feature "
+                    f'"{feature_name}" with role '
+                    f'"{feature_role}".'
+                )

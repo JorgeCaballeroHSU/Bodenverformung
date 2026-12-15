@@ -337,13 +337,35 @@ class Schema(Database):
         );
         """
 
-        experiment_features="""CREATE TABLE IF NOT EXISTS experiment_features (
-            experiment_id INTEGER,
-            feature_id INTEGER,
-            PRIMARY KEY (experiment_id, feature_id),
-            FOREIGN KEY (experiment_id) REFERENCES prediction_experiments(id) ON DELETE CASCADE,
-            FOREIGN KEY (feature_id) REFERENCES features(id) ON DELETE CASCADE
-        );"""
+        experiment_features = """
+        CREATE TABLE IF NOT EXISTS experiment_features (
+            experiment_id INTEGER NOT NULL,
+            feature_id INTEGER NOT NULL,
+            feature_role TEXT NOT NULL,
+
+            PRIMARY KEY (
+                experiment_id,
+                feature_id,
+                feature_role
+            ),
+
+            FOREIGN KEY (experiment_id)
+                REFERENCES prediction_experiments(id)
+                ON DELETE CASCADE,
+
+            FOREIGN KEY (feature_id)
+                REFERENCES features(id)
+                ON DELETE CASCADE,
+
+            CHECK (
+                feature_role IN (
+                    'timeseries_input',
+                    'static_input',
+                    'target'
+                )
+            )
+        );
+        """
 
         predictions="""CREATE TABLE IF NOT EXISTS predictions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,

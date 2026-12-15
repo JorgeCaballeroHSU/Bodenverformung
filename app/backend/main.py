@@ -1,3 +1,4 @@
+# Queue integration: preserves existing models, database tables, and test_id splits.
 from fastapi import FastAPI,Body, HTTPException, UploadFile, File
 from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
@@ -30,6 +31,25 @@ from services.auxiliary import (
     build_plot_samples
 )
 
+gpus = tf.config.list_physical_devices(
+    "GPU"
+)
+
+for gpu in gpus:
+
+    try:
+        tf.config.experimental.set_memory_growth(
+            gpu,
+            True
+        )
+
+    except RuntimeError as error:
+
+        print(
+            "Could not enable GPU memory growth: "
+            f"{error}"
+        )
+        
 # Creates database according to defined schema
 Schema()
 
@@ -648,14 +668,14 @@ async def train_model(config: TrainRequest):
         experiment_combinations
     )
 
-    if total_experiments > 100:
+    if total_experiments > 1000:
 
         raise HTTPException(
             status_code=400,
             detail=(
                 f"The selected values generate "
                 f"{total_experiments} experiments. "
-                "The maximum allowed is 100."
+                "The maximum allowed is 1000."
             )
         )
 
@@ -840,6 +860,8 @@ async def train_model(config: TrainRequest):
         experiment_combinations,
         start=1
     ):
+
+        model = None
 
         (
             lookback_steps,
@@ -1169,7 +1191,11 @@ async def train_model(config: TrainRequest):
                     ),
                     linear_trend_r2=float(
                         trend_r2
-                    )
+                    ),
+
+                    timeseries_inputs=config.inputs,
+                    static_inputs=config.static_inputs,
+                    targets=config.targets
                 )
             )
 
@@ -1307,6 +1333,9 @@ async def train_model(config: TrainRequest):
 
         finally:
 
+            if model is not None:
+                del model
+
             tf.keras.backend.clear_session()
             gc.collect()
 
@@ -1395,7 +1424,58 @@ async def experiments():
             """
         )
 
-        return rows
+        experiments = []
+
+        for row in rows:
+
+            experiments.append({
+                "experiment_id": row["id"],
+                "experiment_name": row["experiment_name"],
+                "model": row["model_type"],
+                "targets": row["prediction_target"],
+
+                "horizon": row["prediction_horizon"],
+                "lookback_steps": row["lookback_steps"],
+
+                "epochs": row["epochs"],
+                "batch_size": row["batch_size"],
+                "learning_rate": row["learning_rate"],
+                "dropout": row["dropout"],
+                "units": row["units"],
+
+                "training_samples": row["training_samples"],
+                "validation_samples": row["validation_samples"],
+                "test_samples": row["test_samples"],
+
+                "mae": row["mae"],
+                "rmse": row["rmse"],
+                "r2": row["r2"],
+
+                "persistence": {
+                    "mae": row["persistence_mae"],
+                    "rmse": row["persistence_rmse"],
+                    "r2": row["persistence_r2"]
+                },
+
+                "moving_average": {
+                    "mae": row["moving_average_mae"],
+                    "rmse": row["moving_average_rmse"],
+                    "r2": row["moving_average_r2"]
+                },
+
+                "linear_trend": {
+                    "mae": row["linear_trend_mae"],
+                    "rmse": row["linear_trend_rmse"],
+                    "r2": row["linear_trend_r2"]
+                },
+
+                "created_at": row["created_at"],
+                "experiment_config": row["experiment_config"],
+
+                "status": "completed"
+            })
+
+        return experiments
 
     finally:
 
@@ -1494,3 +1574,31 @@ async def latest_experiment():
     finally:
 
         db.closeConnection()
+from training_queue import enqueue_order, list_orders, get_order, cancel_order, start_worker
+
+@app.on_event("startup")
+async def start_training_queue_worker():
+    start_worker(BASE_DIR)
+
+@app.post("/api/training-orders", status_code=202)
+async def submit_training_order(config: TrainRequest):
+    validate_training_configuration(config)
+    return enqueue_order(BASE_DIR, config.model_dump() if hasattr(config, "model_dump") else config.dict())
+
+@app.get("/api/training-orders")
+async def training_orders():
+    return list_orders(BASE_DIR)
+
+@app.get("/api/training-orders/{order_id}")
+async def training_order(order_id: int):
+    order = get_order(BASE_DIR, order_id)
+    if order is None:
+        raise HTTPException(status_code=404, detail="Training order not found")
+    return order
+
+@app.post("/api/training-orders/{order_id}/cancel")
+async def cancel_training_order(order_id: int):
+    result = cancel_order(BASE_DIR, order_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail="Training order not found")
+    return result
